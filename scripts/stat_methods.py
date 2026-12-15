@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Pure-stdlib statistical primitives with optional scipy acceleration (seed=42 deterministic)."""
 from __future__ import annotations
-
 import math, random
 from typing import Any, Sequence
-
 try:
     from scipy import stats as sp_stats  # type: ignore
     HAS_SCIPY = True
 except Exception:
     sp_stats, HAS_SCIPY = None, False
-
 def _sf(x: Any) -> float | None:
     if x is None or isinstance(x, bool):
         return None
@@ -98,7 +95,6 @@ def _ranks_with_ties(vals: Sequence[float]) -> tuple[list[float], float]:
     return ranks, tie_sum
 def _none_test(note: str, **extra: Any) -> dict[str, Any]:
     return {"method": "none", "statistic": None, "df": None, "p_value": None, "effect_size": None, "effect_metric": "none", "ci_low": None, "ci_high": None, "ci_level": 0.95, "engine": "stdlib", "note": note, **extra}
-
 def describe_series(vals: Sequence[Any], unit: str = "") -> dict[str, Any]:
     """Compute descriptive statistics and IQR outlier count."""
     xs = _clean(vals)
@@ -119,7 +115,8 @@ def check_normality(vals: Sequence[Any]) -> dict[str, Any]:
     if HAS_SCIPY and n <= 5000:
         stat, p = sp_stats.shapiro(xs)
         return {"method": "shapiro_wilk", "statistic": float(stat), "p_value": (pv := _clamp_p(float(p))), "passed": pv >= 0.05, "engine": "scipy", "note": ""}
-    m, diffs = math.fsum(xs) / n, [x - (math.fsum(xs) / n) for x in xs]
+    m = math.fsum(xs) / n
+    diffs = [x - m for x in xs]
     if (scale := max((abs(d) for d in diffs), default=0.0)) <= 0.0 or not math.isfinite(scale):
         return {"method": "none", "statistic": 0.0, "p_value": None, "passed": None, "engine": "stdlib", "note": "zero or non-finite variance: skipped"}
     m2, m3, m4 = (math.fsum((d / scale) ** k for d in diffs) / n for k in (2, 3, 4))
@@ -132,14 +129,14 @@ def check_homogeneity(groups: Sequence[Sequence[Any]]) -> dict[str, Any]:
     gs = [_clean(g) for g in groups]
     if len(gs) < 2 or any(len(g) < 2 for g in gs):
         return {"method": "brown_forsythe", "statistic": None, "df1": None, "df2": None, "p_value": None, "passed": None, "engine": "stdlib", "note": "requires >= 2 groups with n >= 2"}
-    zs = [[abs(x - _quantile(sorted(g), 0.5)) for x in g] for g in gs]
+    medians = [_quantile(sorted(g), 0.5) for g in gs]
+    zs = [[abs(x - med) for x in g] for g, med in zip(gs, medians)]
     flat = [x for z in zs for x in z]
     if (sc := max(flat, default=0.0)) <= 0.0:
         return {"method": "brown_forsythe", "statistic": None, "df1": len(gs) - 1, "df2": len(flat) - len(gs), "p_value": None, "passed": None, "engine": "stdlib", "note": "zero within-group dispersion"}
     zs = [[x / sc for x in z] for z in zs]
     n_tot, grand = len(flat), math.fsum(x for z in zs for x in z) / len(flat)
-    ss_b = math.fsum(len(z) * (math.fsum(z) / len(z) - grand) ** 2 for z in zs)
-    ss_w = math.fsum(math.fsum((x - math.fsum(z) / len(z)) ** 2 for x in z) for z in zs)
+    ss_b, ss_w = _sums_of_squares(zs, grand)
     df1, df2 = len(gs) - 1, n_tot - len(gs)
     if ss_w <= 1e-30:
         return {"method": "brown_forsythe", "statistic": None, "df1": df1, "df2": df2, "p_value": None, "passed": None, "engine": "stdlib", "note": "zero within-group dispersion"}
@@ -164,8 +161,8 @@ def _hl_ci(x1: Sequence[float], x2: Sequence[float], seed: int) -> tuple[float, 
         est, m, se = _quantile(diffs, 0.5), len(diffs), math.sqrt(n1 * n2 * (n1 + n2 + 1) / 12.0)
         return est, min(est, diffs[max(0, min(m - 1, int(0.5 * m - 1.959964 * se)))]), max(est, diffs[max(0, min(m - 1, int(math.ceil(0.5 * m + 1.959964 * se)) - 1))])
     rng = random.Random(seed)
-    est = _quantile(sorted(rng.choice(x1) - rng.choice(x2) for _ in range(1000)), 0.5)
-    boots = sorted(_quantile(sorted(rng.choice(x1) for _ in range(n1)), 0.5) - _quantile(sorted(rng.choice(x2) for _ in range(n2)), 0.5) for _ in range(1000))
+    est = _quantile(sorted(x1), 0.5) - _quantile(sorted(x2), 0.5)
+    boots = sorted(_quantile(sorted(rng.choices(x1, k=n1)), 0.5) - _quantile(sorted(rng.choices(x2, k=n2)), 0.5) for _ in range(1000))
     return est, min(est, _quantile(boots, 0.025)), max(est, _quantile(boots, 0.975))
 def _mwu(x1: Sequence[float], x2: Sequence[float], seed: int) -> dict[str, Any]:
     n1, n2 = len(x1), len(x2)
@@ -173,7 +170,7 @@ def _mwu(x1: Sequence[float], x2: Sequence[float], seed: int) -> dict[str, Any]:
     u1, n = math.fsum(ranks[:n1]) - n1 * (n1 + 1) / 2.0, n1 + n2
     sd_u = math.sqrt(max(0.0, (n1 * n2 / 12.0) * ((n + 1.0) - tie_sum / (n * (n - 1)))))
     du, (est, lo, hi) = abs(u1 - 0.5 * n1 * n2), _hl_ci(x1, x2, seed)
-    return {"method": "mann_whitney_u", "statistic": u1, "df": None, "p_value": 1.0 if sd_u == 0.0 else _norm_p_two((du - 0.5) / sd_u if du > 0.5 else 0.0), "estimate": est, "estimate_metric": "hodges_lehmann_shift", "effect_size": max(-1.0, min(1.0, 2.0 * u1 / (n1 * n2) - 1.0)), "effect_metric": "rank_biserial_r", "ci_low": lo, "ci_high": hi, "ci_level": 0.95}
+    return {"method": "mann_whitney_u", "statistic": u1, "df": None, "p_value": 1.0 if sd_u == 0.0 else _norm_p_two((du - 0.5) / sd_u if du > 0.5 else 0.0), "estimate": est, "estimate_metric": "hodges_lehmann_shift" if max(n1, n2) <= 200 else "difference_of_medians", "effect_size": max(-1.0, min(1.0, 2.0 * u1 / (n1 * n2) - 1.0)), "effect_metric": "rank_biserial_r", "ci_low": lo, "ci_high": hi, "ci_level": 0.95}
 def _wilcoxon(diffs: Sequence[float], seed: int) -> dict[str, Any]:
     nz = [d for d in diffs if d != 0.0]
     if not (m := len(nz)):
@@ -182,19 +179,21 @@ def _wilcoxon(diffs: Sequence[float], seed: int) -> dict[str, Any]:
     w_pos, w_tot = math.fsum(r for d, r in zip(nz, ranks) if d > 0.0), m * (m + 1) / 2.0
     sd_w, dw = math.sqrt(max(0.0, (m * (m + 1) * (2 * m + 1) - 0.5 * tie_sum) / 24.0)), abs(w_pos - 0.5 * w_tot)
     p = 1.0 if sd_w == 0.0 else _norm_p_two((dw - 0.5) / sd_w if dw > 0.5 else 0.0)
-    if len(diffs) <= 200:
+    if len(diffs) <= 1000:
         walsh = sorted(0.5 * (diffs[i] + diffs[j]) for i in range(len(diffs)) for j in range(i, len(diffs)))
-        est, se = _quantile(walsh, 0.5), math.sqrt(len(walsh) * (len(diffs) + 1) / 6.0)
+        est, se = _quantile(walsh, 0.5), math.sqrt(len(walsh) * (2 * len(diffs) + 1) / 12.0)
         lo, hi = min(est, walsh[max(0, min(len(walsh) - 1, int(0.5 * len(walsh) - 1.959964 * se)))]), max(est, walsh[max(0, min(len(walsh) - 1, int(math.ceil(0.5 * len(walsh) + 1.959964 * se)) - 1))])
     else:
-        boots = sorted(_quantile(sorted(random.Random(seed + b).choice(diffs) for _ in range(len(diffs))), 0.5) for b in range(1000))
+        rng = random.Random(seed)
+        boots = sorted(_quantile(sorted(rng.choices(diffs, k=len(diffs))), 0.5) for _ in range(1000))
         est = _quantile(sorted(diffs), 0.5)
         lo, hi = min(est, _quantile(boots, 0.025)), max(est, _quantile(boots, 0.975))
-    return {"method": "wilcoxon_signed_rank", "statistic": min(w_pos, w_tot - w_pos), "df": None, "p_value": p, "estimate": est, "estimate_metric": "hodges_lehmann_pseudomedian", "effect_size": max(-1.0, min(1.0, (2.0 * w_pos - w_tot) / w_tot)), "effect_metric": "rank_biserial_r", "ci_low": lo, "ci_high": hi, "ci_level": 0.95}
-
+    return {"method": "wilcoxon_signed_rank", "statistic": min(w_pos, w_tot - w_pos), "df": None, "p_value": p, "estimate": est, "estimate_metric": "hodges_lehmann_pseudomedian" if len(diffs) <= 1000 else "median_difference", "effect_size": max(-1.0, min(1.0, (2.0 * w_pos - w_tot) / w_tot)), "effect_metric": "rank_biserial_r", "ci_low": lo, "ci_high": hi, "ci_level": 0.95}
 def compare_two_groups(g1: Sequence[Any], g2: Sequence[Any], paired: bool = False, seed: int = 42) -> dict[str, Any]:
     """Automatic assumption-aware two-group comparison with effect size and 95% CI."""
     if paired:
+        if len(g1) != len(g2):
+            return _none_test("unequal paired lengths", assumption_checks={})
         diffs = [float(a) - float(b) for a, b in zip(g1, g2) if _sf(a) is not None and _sf(b) is not None]
         if len(diffs) < 3:
             return _none_test("n < 3: paired test skipped", assumption_checks={})
@@ -247,10 +246,12 @@ def _kw_stat(gs: Sequence[Sequence[float]]) -> tuple[float, int, float, float]:
     denom = 1.0 - tie_sum / (n_tot ** 3 - n_tot) if n_tot > 1 else 1.0
     h, df = max(0.0, h_raw / denom if denom > 1e-12 else 0.0), len(gs) - 1
     return h, df, _chi2_p(h, df), min(1.0, max(0.0, (h - df + 1.0) / (n_tot - df)) if n_tot > df else 0.0)
+def _sums_of_squares(groups, grand):
+    means = [math.fsum(g) / len(g) for g in groups]
+    return math.fsum(len(g) * (m - grand) ** 2 for g, m in zip(groups, means)), math.fsum((x - m) ** 2 for g, m in zip(groups, means) for x in g)
 def _om2(sub: Sequence[Sequence[float]]) -> tuple[float, float, float, float]:
     nt, gm = sum(len(g) for g in sub), math.fsum(x for g in sub for x in g) / sum(len(g) for g in sub)
-    ssb = math.fsum(len(g) * (math.fsum(g) / len(g) - gm) ** 2 for g in sub)
-    ssw = math.fsum(math.fsum((x - math.fsum(g) / len(g)) ** 2 for x in g) for g in sub)
+    ssb, ssw = _sums_of_squares(sub, gm)
     msw = ssw / max(1, nt - len(sub))
     return ((ssb / (len(sub) - 1)) / msw if msw > 1e-30 else 0.0), float(len(sub) - 1), float(nt - len(sub)), max(0.0, min(1.0, (ssb - (len(sub) - 1) * msw) / max(1e-30, ssb + ssw + msw)))
 def compare_multi_groups(groups: dict[str, Sequence[Any]] | Sequence[Sequence[Any]], posthoc_correction: str = "holm", seed: int = 42) -> dict[str, Any]:
@@ -260,24 +261,25 @@ def compare_multi_groups(groups: dict[str, Sequence[Any]] | Sequence[Sequence[An
         return _none_test("requires >= 2 groups with n >= 2", df1=None, df2=None, pairwise_results=[], assumption_checks={})
     gs, names = [v for _, v in cmap], [nm for nm, _ in cmap]
     norms, homo = {k: check_normality(v) for k, v in cmap}, check_homogeneity(gs)
-    all_norm, any_var = all(n["passed"] is True for n in norms.values()), any(_mean_sd(v)[1] > 0.0 for v in gs)
+    summaries = [_mean_sd(g) for g in gs]
+    all_norm, any_var = all(n["passed"] is True for n in norms.values()), any(sd > 0.0 for _, sd in summaries)
     rng, n_tot, k, has_q = random.Random(seed), sum(len(v) for v in gs), len(gs), HAS_SCIPY and hasattr(sp_stats, "studentized_range")
     pairs, pw = [(i, j) for i in range(k) for j in range(i + 1, k)], []
     if all_norm and any_var:
         f_stat, df1, df2, eff = _om2(gs)
         is_homo = homo["passed"] is True
         if not is_homo:
-            ws = [len(g) / max(1e-30, _mean_sd(g)[1] ** 2) for g in gs]
+            ws = [len(g) / max(1e-30, sd ** 2) for g, (_, sd) in zip(gs, summaries)]
             w_sum = math.fsum(ws)
-            m_w = math.fsum(w * _mean_sd(g)[0] for w, g in zip(ws, gs)) / w_sum
+            m_w = math.fsum(w * mean for w, (mean, _) in zip(ws, summaries)) / w_sum
             lam = math.fsum(((1.0 - w / w_sum) ** 2) / (len(g) - 1) for w, g in zip(ws, gs))
-            f_stat, df2 = (math.fsum(w * (_mean_sd(g)[0] - m_w) ** 2 for w, g in zip(ws, gs)) / (k - 1)) / (1.0 + 2.0 * (k - 2) * lam / (k * k - 1)), max(1.0, (k * k - 1) / max(1e-12, 3.0 * lam))
+            f_stat, df2 = (math.fsum(w * (mean - m_w) ** 2 for w, (mean, _) in zip(ws, summaries)) / (k - 1)) / (1.0 + 2.0 * (k - 2) * lam / (k * k - 1)), max(1.0, (k * k - 1) / max(1e-12, 3.0 * lam))
         pv, meth, eff_m = _f_p(f_stat, df1, df2), "oneway_anova" if is_homo else "welch_anova", "omega_squared"
         boots = sorted(_om2([[rng.choice(g) for _ in range(len(g))] for g in gs])[3] for _ in range(300))
-        sp_w = math.sqrt(max(1e-30, math.fsum(math.fsum((x - _mean_sd(g)[0]) ** 2 for x in g) for g in gs) / max(1.0, n_tot - k)))
+        sp_w = math.sqrt(max(1e-30, math.fsum((len(g) - 1) * sd ** 2 for g, (_, sd) in zip(gs, summaries)) / (n_tot - k)))
         q_name, fb_name, raw_ps = ("tukey_hsd", "pooled_pairwise_t_holm", []) if is_homo else ("games_howell", "welch_pairwise_t_holm", [])
         for i, j in pairs:
-            (m1, s1), (m2, s2) = _mean_sd(gs[i]), _mean_sd(gs[j])
+            (m1, s1), (m2, s2) = summaries[i], summaries[j]
             v1, v2 = s1 * s1 / len(gs[i]), s2 * s2 / len(gs[j])
             t_v, df_ij = ((m1 - m2) / (sp_w * math.sqrt(1.0 / len(gs[i]) + 1.0 / len(gs[j]))), df2) if is_homo else ((m1 - m2) / math.sqrt(max(1e-30, v1 + v2)), ((v1 + v2) ** 2) / max(1e-30, v1 * v1 / (len(gs[i]) - 1) + v2 * v2 / (len(gs[j]) - 1)))
             raw_ps.append(pr := _t_p_two(abs(t_v), df_ij))
@@ -299,6 +301,8 @@ def compare_multi_groups(groups: dict[str, Sequence[Any]] | Sequence[Sequence[An
     return {"method": meth, "statistic": f_stat, "df1": df1, "df2": df2, "p_value": pv, "estimate": eff, "effect_size": eff, "effect_metric": eff_m, "ci_low": min(eff, _quantile(boots, 0.025)), "ci_high": max(eff, _quantile(boots, 0.975)), "ci_level": 0.95, "pairwise_results": pw, "assumption_checks": {"normality": norms, "homogeneity": homo}, "engine": "scipy+stdlib" if has_q else "stdlib"}
 def correlation_test(xs: Sequence[Any], ys: Sequence[Any], method: str = "auto") -> dict[str, Any]:
     """Pearson r or Spearman rho with r^2 and Fisher-z 95% CI."""
+    if len(xs) != len(ys):
+        return _none_test("unequal paired lengths", r=None, r_squared=None)
     pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if _sf(x) is not None and _sf(y) is not None]
     if (n := len(pairs)) < 3 or max(p[0] for p in pairs) == min(p[0] for p in pairs) or max(p[1] for p in pairs) == min(p[1] for p in pairs):
         return _none_test("n < 3 or zero variance: correlation skipped", r=None, r_squared=None)
@@ -357,6 +361,8 @@ def ols_with_vif(X: Sequence[Sequence[Any]], y: Sequence[Any], feature_names: Se
     n, p = len(rows), len(rows[0][0]) if rows else 0
     names = list(feature_names) if feature_names else [f"x{j}" for j in range(p)]
     empty = {"r2": None, "adj_r2": None, "f_stat": None, "df1": p, "df2": max(0, n - p - 1), "p_value": None, "coefficients": [], "vif": [], "residual_normality": None, "degraded": True, "engine": "stdlib"}
+    if len(X) != len(y) or len(names) != p or any(len(r) != p for r, _ in rows):
+        return {**empty, "note": "inconsistent regression input lengths"}
     if n <= p + 1 or p == 0:
         return {**empty, "note": "insufficient observations (n <= p + 1)"}
     xv, yv = [r[0] for r in rows], [r[1] for r in rows]

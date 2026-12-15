@@ -35,7 +35,7 @@ def try_float(val: Any) -> float | None:
     if is_finite_number(val):
         return float(val)
     if isinstance(val, str):
-        s = val.strip().replace(",", "")
+        s = val.strip()  # No locale supplied: never infer comma grouping or decimal scale.
         if not s or s.lower() in MISSING_SENTINELS:
             return None
         try:
@@ -157,7 +157,7 @@ def parse_output_contract(case_obj: Any) -> dict[str, Any]:
         req, mode = (keys or ["case_id", "status"]), ("field_list" if keys else "default_fallback")
         return {"mode": mode, "required_keys": req, "optional_keys": [], "schema_meta_keys": [], "raw_summary": f"{mode}: {len(req)} keys", "field_types": {}, "explicit_artifact_keys": [k for k in req if _is_art_key(k)]}
     if isinstance(raw, dict):
-        is_schema = any(k in raw for k in ("$schema", "properties", "required", "allOf", "$defs", "definitions")) or (raw.get("type") == "object" and isinstance(raw.get("properties"), dict))
+        is_schema = any(k in raw for k in ("$schema", "properties", "required", "allOf", "$defs", "definitions")) or raw == {"type": "object"}
         if is_schema:
             props, req_list = {}, []
             defs = raw.get("$defs") if isinstance(raw.get("$defs"), dict) else (raw.get("definitions") if isinstance(raw.get("definitions"), dict) else {})
@@ -172,10 +172,10 @@ def parse_output_contract(case_obj: Any) -> dict[str, Any]:
                     props.update(blk["properties"])
                 if isinstance(blk.get("required"), list):
                     req_list.extend(str(x) for x in blk["required"] if str(x) not in SCHEMA_META_KEYS)
-            req = list(dict.fromkeys(req_list)) or [str(k) for k in props if str(k) not in SCHEMA_META_KEYS]
+            req = list(dict.fromkeys(req_list))
             opt = [str(k) for k in props if str(k) not in SCHEMA_META_KEYS and str(k) not in req]
             ftypes = {str(k): str(v.get("type") or "") for k, v in props.items() if isinstance(v, dict) and str(k) not in SCHEMA_META_KEYS}
-            return {"mode": "json_schema", "required_keys": req or ["case_id", "status"], "optional_keys": opt, "schema_meta_keys": meta_found, "raw_summary": f"json_schema: {len(req)} required, {len(opt)} optional", "field_types": ftypes, "explicit_artifact_keys": [k for k in (req + opt) if _is_art_key(k)]}
+            return {"mode": "json_schema", "required_keys": req, "optional_keys": opt, "schema_meta_keys": meta_found, "raw_summary": f"json_schema: {len(req)} required, {len(opt)} optional", "field_types": ftypes, "explicit_artifact_keys": [k for k in (req + opt) if _is_art_key(k)]}
         keys = [str(k) for k in raw if str(k) not in SCHEMA_META_KEYS]
         ftypes = {str(k): (v if isinstance(v, str) else "") for k, v in raw.items() if str(k) not in SCHEMA_META_KEYS}
         req, mode = (keys or ["case_id", "status"]), ("kv_dict" if keys else "default_fallback")
@@ -186,9 +186,13 @@ def _iqr_outliers(nums: list[float]) -> int:
     if len(nums) < 4:
         return 0
     s = sorted(nums)
-    q1, q3 = s[len(s) // 4], s[(3 * len(s)) // 4]
+    def quantile(q: float) -> float:
+        pos = q * (len(s) - 1)
+        lo = int(pos)
+        return s[lo] + (pos - lo) * (s[lo + 1] - s[lo])
+    q1, q3 = quantile(0.25), quantile(0.75)
     iqr = q3 - q1
-    return sum(1 for x in s if x != q1) if iqr == 0.0 else sum(1 for x in s if x < q1 - 1.5 * iqr or x > q3 + 1.5 * iqr)
+    return sum(1 for x in s if x < q1 - 1.5 * iqr or x > q3 + 1.5 * iqr)
 
 def _empty_prof(row_count: int = 0) -> dict[str, Any]:
     return {"row_count": row_count, "col_count": 0, "exact_duplicate_rows": 0, "non_id_duplicate_rows": None, "duplicate_column_names": [], "sentinel_counts": {}, "zero_variance_columns": [], "small_sample_warning": row_count < 3, "numeric_scale_span_ratio": None, "columns": [], "candidate_grouping_columns": []}
@@ -221,6 +225,7 @@ def profile_table(headers: list[str], rows: list[list[Any]], pk_cols: set[str] |
         if is_zv:
             zero_var.append(name)
         ci: dict[str, Any] = {"name": name, "inferred_type": ctype, "missing_count": missing, "missing_rate": round(missing / n_rows, 4) if n_rows else 0.0, "valid_numeric_count": valid_n, "unique_count": uniq_n, "unit_mixed_count": unit_mixed, "is_zero_variance": is_zv, "low_sample": valid_n < 3 if ctype == "numeric" else (len(non_miss) < 3), "iqr_outlier_count": _iqr_outliers(nums)}
+        ci["ambiguous_comma_count"] = sum(1 for v in non_miss if "," in v and re.fullmatch(r"[+-]?[\d.,]+(?:[eE][+-]?\d+)?", v) and any(c.isdigit() for c in v))
         if nums:
             lo, hi = min(nums), max(nums)
             ci["min"], ci["max"] = lo, hi

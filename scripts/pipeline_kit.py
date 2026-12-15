@@ -12,6 +12,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import data_probe  # noqa: E402
+from stage_ledger import checkpoint, replay, problems, validate
 import media_probe  # noqa: E402
 
 VALID_STATUSES = {"success", "partial", "needs_review", "failed"}
@@ -100,7 +101,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     task_file = next((p for p in (input_dir / "task.md", input_dir.parent / "task.md", work_dir / "task.md") if p.is_file()), None)
     data_files = data_probe.probe_data_files(input_dir) if input_dir.is_dir() else []
     payload = {
-        "case_id": str((case_obj or {}).get("case_id") or ""), "input_dir": str(input_dir), "work_dir": str(work_dir),
+        "case_id": str((case_obj or {}).get("case_id", "")), "input_dir": str(input_dir), "work_dir": str(work_dir),
         "case_path": str(case_path), "case_parse_error": case_err, "task_md_path": str(task_file) if task_file else None,
         "task_md_summary": _read_text(task_file, max_chars=800).strip() if task_file else "",
         "output_contract": data_probe.parse_output_contract(case_obj or {}),
@@ -110,47 +111,16 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     _write_json_out(payload, args.out)
     return 0
 
-def _resolve_artifact_path(raw: str, base_dirs: list[Path]) -> Path:
-    p = Path(raw)
-    if p.is_absolute():
-        return p
-    for base in base_dirs:
-        if (cand := (base / p).resolve()).is_file():
-            return cand
-    if p.name == raw:
-        for base in base_dirs:
-            if base.is_dir() and (found := next((f for f in base.rglob(raw) if f.is_file()), None)):
-                return found.resolve()
-    return (base_dirs[0] / p).resolve()
-
 def cmd_checkpoint(args: argparse.Namespace) -> int:
-    """Append a verified stage checkpoint to <work>/checkpoints.json without deleting prior artifacts."""
-    work_dir = Path(args.work).resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
-    ledger_path = work_dir / "checkpoints.json"
-    loaded, err = _load_json_safe(ledger_path) if ledger_path.is_file() else (None, "new")
-    ledger = loaded if (err is None and isinstance(loaded, dict) and isinstance(loaded.get("records"), list)) else {"schema_version": "1.0", "records": []}
-    base_dirs, art_entries, missing_arts = [work_dir, Path.cwd().resolve()], [], []
-    for raw in (s.strip() for s in (args.artifacts or "").split(",") if s.strip()):
-        ap = _resolve_artifact_path(raw, base_dirs)
-        ok_f = ap.is_file()
-        if not ok_f:
-            missing_arts.append(raw)
-        art_entries.append({"path": raw, "resolved_path": str(ap), "exists": ok_f, "size_bytes": ap.stat().st_size if ok_f else 0, "sha256": data_probe.sha256_file(ap) if ok_f else ""})
-    rollback_to = args.rollback_to if args.rollback_to is not None else (max(1, args.stage - 1) if args.status == "rolled_back" else None)
-    delta_n = (args.n_out - args.n_in) if (args.n_in is not None and args.n_out is not None) else None
-    record: dict[str, Any] = {
-        "seq": len(ledger["records"]) + 1, "timestamp": _now_iso(), "stage": args.stage, "name": args.name,
-        "status": args.status, "n_in": args.n_in, "n_out": args.n_out, "delta_n": delta_n,
-        "artifacts": art_entries, "missing_artifacts": missing_arts, "rollback_to": rollback_to, "note": args.note or "",
-    }
-    if args.status == "rolled_back":
-        record["diagnosis"] = args.note or f"Stage {args.stage} ({args.name}) rolled back to stage {rollback_to}"
-    ledger["records"].append(record)
-    ledger["updated_at"], ledger["latest_stage"] = record["timestamp"], args.stage
-    ledger["active_rollback_to"] = rollback_to if args.status == "rolled_back" else None
-    ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": True, "ledger_path": str(ledger_path), "total_records": len(ledger["records"]), "record": record}, ensure_ascii=False, indent=2))
+    paths = [x.strip() for x in (args.artifacts or "").split(",") if x.strip()]
+    try:
+        result = checkpoint(args.work, args.stage, args.name, status=args.status,
+                            artifacts=paths, n_in=args.n_in, n_out=args.n_out,
+                            rollback_to=args.rollback_to, note=args.note)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 def _collect_declared_artifacts(res_data: dict[str, Any], base_dirs: list[Path]) -> list[tuple[str, str, Path]]:
@@ -173,7 +143,7 @@ def _collect_declared_artifacts(res_data: dict[str, Any], base_dirs: list[Path])
             if (not suf and UNIT_RATIO_RE.match(s)) or any(c in s for c in ("\u3002", "\uff0c", ";", "\n")):
                 return
             if suf in ARTIFACT_EXTS or (any(h in low for h in PATH_KEY_HINTS) and " " not in s and any(c in s for c in ("/", "\\", "."))):
-                ap = _resolve_artifact_path(s, base_dirs)
+                ap = (base_dirs[0] / s).resolve()
                 if (key_name, ap) not in seen:
                     seen.add((key_name, ap))
                     items.append((key_name, s, ap))
@@ -189,11 +159,24 @@ def _audit_checkpoints(res_data: dict[str, Any], status: str, work_dir: Path | N
             errors.append(f"[Check 7] Corrupted checkpoints.json: {err}")
             return
         if isinstance(obj, dict) and isinstance(obj.get("records"), list):
-            records = [r for r in obj["records"] if isinstance(r, dict)]
+            records = obj["records"]
+        else:
+            errors.append("[Check 7] Invalid ledger structure")
+            return
     elif isinstance(res_data.get("pipeline_checkpoints"), list):
         records = [r for r in res_data["pipeline_checkpoints"] if isinstance(r, dict)]
     if not records:
         warnings.append("[Check 7] No checkpoints.json or pipeline_checkpoints found.")
+        return
+    try:
+        live, pending = replay(records)
+        records = list(live.values())
+        findings = list(problems(live, work_dir or output_dir))
+        if pending:
+            findings.append(f"resume at stage {pending[0]}; invalid stages: {pending}")
+        (errors if status == "success" else warnings).extend(f"[Check 7] {x}" for x in findings)
+    except (ValueError, OSError) as exc:
+        errors.append(f"[Check 7] {exc}")
         return
     stages = {r.get("stage") for r in records if isinstance(r.get("stage"), int)}
     if status == "success" and len(stages) < 3:
@@ -279,7 +262,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
     input_dir, case_path = _resolve_target(args.input, "case.json")
     output_dir, result_path = _resolve_target(args.output, "result.json")
     work_dir = Path(args.work).resolve() if args.work else None
-    base_dirs = [output_dir] + ([work_dir] if work_dir else []) + [Path.cwd().resolve()]
+    base_dirs = [output_dir]
+    if args.report:
+        dest = Path(args.report).resolve()
+        protected = [case_path, result_path] + ([work_dir / "checkpoints.json"] if work_dir else [])
+        if dest.is_relative_to(input_dir) or any(dest == p.resolve() or (
+                dest.exists() and p.exists() and dest.samefile(p)) for p in protected):
+            _write_json_out({"ok": False, "exit_code": 1, "errors": ["Choose a separate audit report outside inputs, results and checkpoints."]}, "")
+            return 1
     res_data, res_err = _load_json_safe(result_path)
     if res_err or not isinstance(res_data, dict):
         errors.append(f"[Check 1] {res_err or 'result.json must be a JSON object'}")
@@ -290,7 +280,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if case_err or not isinstance(case_obj, dict):
         warnings.append(f"[Check 2] Input case.json unavailable/invalid: {case_err or 'non-object'}")
         case_obj = {}
-    exp_cid, got_cid = str(case_obj.get("case_id") or ""), str(res_data.get("case_id") or "")
+    exp_cid, got_cid = str(case_obj.get("case_id", "")), str(res_data.get("case_id", ""))
     if exp_cid and got_cid != exp_cid:
         errors.append(f"[Check 2] case_id mismatch: expected '{exp_cid}', got '{got_cid}'")
     else:
@@ -298,12 +288,19 @@ def cmd_audit(args: argparse.Namespace) -> int:
     contract = data_probe.parse_output_contract(case_obj)
     if leaks := _find_schema_leaks(res_data):
         errors.append(f"[Check 3] JSON Schema meta-keywords leaked: {leaks}")
+    if contract.get("mode") == "json_schema":
+        errors.extend(f"[Check 3] {issue}" for issue in validate(res_data, case_obj.get("output_contract")))
     for rk in contract.get("required_keys", []):
         val = res_data.get(rk)
-        if rk not in res_data or (not (rk.lower() in ("change_records", "change_log") and isinstance(val, list)) and not _non_empty(val)):
+        if rk not in res_data or (contract.get("mode") != "json_schema" and not (rk.lower() in ("change_records", "change_log") and isinstance(val, list)) and not _non_empty(val)):
             errors.append(f"[Check 3] Missing or empty required contract key '{rk}'")
     passes.append(f"[Check 3] output_contract ({contract.get('mode')}) checked.")
     status = str(res_data.get("status") or "").strip()
+    raw_contract = case_obj.get("output_contract")
+    if isinstance(raw_contract, dict) and isinstance(raw_contract.get("properties"), dict):
+        spec = raw_contract["properties"].get("status")
+        if isinstance(spec, dict) and status in (spec.get("enum") or []) and status in {"ok", "complete", "completed"}:
+            status = "success"  # internal classification only, never change the supplied result
     if status not in VALID_STATUSES:
         errors.append(f"[Check 4] Invalid status '{status}'; allowed={sorted(VALID_STATUSES)}")
     elif status != "success" and not (_non_empty(res_data.get("uncertainty")) or _non_empty(res_data.get("limits"))):
@@ -312,7 +309,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         passes.append(f"[Check 4] status='{status}' validated.")
     declared = _collect_declared_artifacts(res_data, base_dirs)
     for k, raw_s, ap in declared:
-        if not ap.is_file() or ap.stat().st_size == 0:
+        if not ap.is_relative_to(output_dir) or not ap.is_file() or ap.stat().st_size == 0:
             errors.append(f"[Check 5] Missing or empty declared file ({k}='{raw_s}'): {ap}")
     passes.append(f"[Check 5] Checked {len(declared)} declared file artifact(s).")
     if "change_records" in res_data and not isinstance(res_data["change_records"], list):

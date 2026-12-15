@@ -6,18 +6,18 @@
 
 ## 一、四态 `output_contract` 100% 优先与防 Schema 键泄漏规范
 
-构建 `/app/output/result.json` 前，必须以 `pipeline_kit.py inspect` 解析出的 `output_contract` 为唯一结构基准：
+构建 `/app/output/result.json` 前，以原始任务契约为准，inspect 只提供摘要：
 
 1. **四态契约解析规则（`mode`）**：
-   - `json_schema`：展开业务必填键（支持 `required`、`properties`、`allOf` 浅层合并与 `$defs`）；若无 `required` 则提取非元关键字属性名。
+   - `json_schema`：展开业务必填键（支持 `required`、`properties`、`allOf` 浅层合并与 `$defs`）；若无 `required` 或为空，则属性默认可选。审计只检查常用类型、局部引用、枚举、必填项及额外属性限制，不支持完整 JSON Schema。
    - `field_list`：将字符串列表直接作为 `result.json` 顶层必填键名。
    - `kv_dict`：提取非元关键字的业务键名及其期望类型或路径约定。
-   - `default_fallback`：未声明契约时，回退使用第二节默认结构（必填 `case_id`、`status`、`sources`、`change_records`、`pipeline_checkpoints` 及对应产物键）。
+   - `default_fallback`：未声明契约时，回退使用第二节默认结构（保留 `case_id`、`status`、`sources`、`uncertainty`、`change_records`，按任务补充检查点摘要和产物键）。
 2. **严禁 Schema 元关键字泄漏**：严禁将 `$schema`、`$id`、`$defs`、`definitions`、`properties`、`required`、`allOf`、`anyOf`、`oneOf`、`items`、`additionalProperties` 等元关键字写入 `result.json`。
 3. **100% 命名与结构优先**：`output_contract`（及 `task.md` 明确约定）的键名、层级或内嵌对象拥有 **100% 优先级**（例如 `stats_json`、`report_md`、`figures`、`script_path` 或内嵌统计字典）；**仅在未定制结构时回退第二节默认格式**。
 4. **严格路径解析与防误判规则**：
-   - 相对路径优先相对 `result.json` 父目录解析，支持子目录查找并回退 `cwd`；标量 `0` 与 `False` 均属合法非空值。
-   - 仅路径类键检查磁盘存在性，单位字符串（如 `"pg/mL"`）、URL（`https://...`）及自然语言 `summary`/`results` 不按文件存在性误杀；无变更时 `change_records: []` 合法。
+   - 相对路径严格从 `result.json` 父目录解析，必须包含实际子目录，禁止跨目录寻找同名文件；标量 `0` 与 `False` 均属合法非空值。
+   - 路径类键或含已知文件后缀的值会检查磁盘存在性，单位字符串（如 `"pg/mL"`）、URL（`https://...`）及自然语言 `summary`/`results` 不按文件存在性误杀；无变更时 `change_records: []` 合法。
    - `pipeline_kit.py audit` 为**严格只读校验**，绝不自动修改 `result.json`，且任何降级态严禁清空磁盘已有合法产物。
 
 ---
@@ -48,10 +48,10 @@ python3 -B /skills/weekly-skill/scripts/pipeline_kit.py inspect --input /input -
 # Step 3: 运行原生五段分析脚本（按需导入 scripts/stat_methods.py）并逐段登记检查点
 python3 -B /app/output/run_pipeline.py --input /input --work /app/work --output /app/output
 python3 -B /skills/weekly-skill/scripts/pipeline_kit.py checkpoint --work /app/work --stage 1 --name ingest_align --status completed --artifacts /app/work/aligned.csv --n-in 120 --n-out 120
-python3 -B /skills/weekly-skill/scripts/pipeline_kit.py checkpoint --work /app/work --stage 2 --name clean_qc --status completed --artifacts /app/output/cleaned_data.csv --n-in 120 --n-out 118 --note "filter: removed 2 non-id duplicates"
+python3 -B /skills/weekly-skill/scripts/pipeline_kit.py checkpoint --work /app/work --stage 2 --name clean_qc --status completed --artifacts /app/output/cleaned_data.csv --n-in 120 --n-out 118 --note "filter: removed 2 confirmed duplicate records"
 
 # 若 Stage 3 假设校验触发方法回退重算，先登记 rolled_back 指针再执行修正段：
-python3 -B /skills/weekly-skill/scripts/pipeline_kit.py checkpoint --work /app/work --stage 3 --name stat_model --status rolled_back --rollback-to 2 --note "Shapiro p<0.01; fallback to Kruskal-Wallis + Dunn-Holm"
+python3 -B /skills/weekly-skill/scripts/pipeline_kit.py checkpoint --work /app/work --stage 3 --name stat_model --status rolled_back --rollback-to 3 --note "Shapiro p<0.01; fallback to Kruskal-Wallis + Dunn-Holm"
 python3 -B /skills/weekly-skill/scripts/pipeline_kit.py checkpoint --work /app/work --stage 3 --name stat_model --status completed --artifacts /app/output/statistical_results.json --n-in 118 --n-out 118
 
 # Step 4: 只读 10 项分级硬审计（不改写 result.json）
@@ -76,7 +76,7 @@ python3 -B /skills/weekly-skill/scripts/pipeline_kit.py audit --input /input --o
   ],
   "pipeline_checkpoints": [
     {"stage": 1, "name": "ingest_align", "status": "completed", "n_in": 120, "n_out": 120},
-    {"stage": 2, "name": "clean_qc", "status": "completed", "n_in": 120, "n_out": 118, "note": "filter: non-id dedup"},
+    {"stage": 2, "name": "clean_qc", "status": "completed", "n_in": 120, "n_out": 118, "note": "filter: confirmed duplicates"},
     {"stage": 3, "name": "stat_model", "status": "completed", "n_in": 118, "n_out": 118},
     {"stage": 4, "name": "visualization", "status": "completed", "n_in": 118, "n_out": 118},
     {"stage": 5, "name": "report_backfill", "status": "completed", "n_in": 118, "n_out": 118}
@@ -110,7 +110,7 @@ python3 -B /skills/weekly-skill/scripts/pipeline_kit.py audit --input /input --o
 | :---: | :--- | :--- |
 | 1 | 契约与零污染 | 100% 匹配 `output_contract` 必填键，零 `$schema`/`properties`/`required`/`$defs`/`allOf` 泄漏 |
 | 2 | 样本守恒与留痕 | `n_in -> n_out`、`change_records`、`checkpoints.json` 与报告样本量自洽，未将哨兵填 `0` 或擅自插补 |
-| 3 | 统计前提与校正 | 先检正态/齐性/VIF 再路由方法，禁 ≥3 组错套未校正 t 检验，主检验绑效应量、95% CI 与多重校正 |
-| 4 | 无视觉出图合规 | 图表（若有）使用 `Agg` 后端、色盲安全配色、含物理单位/`n`/误差棒定义，且通过 `media_probe` 验活 |
+| 3 | 统计前提与校正 | 需要推断时按所选方法核对适用前提，禁 ≥3 组错套未校正 t 检验，主检验绑效应量、95% CI 与多重校正 |
+| 4 | 无视觉出图合规 | 图表（若有）用无界面方式渲染，Matplotlib 使用 `Agg` 后端、色盲安全配色、含物理单位/`n`/误差棒定义，且通过 `media_probe` 验活 |
 | 5 | 报告数字同源回填 | `analysis_report.md` 关键统计量、p 值、效应量与样本量直接回填自统计 JSON，无记忆编造或因果夸大 |
 | 6 | 可复跑与诚实降级 | `.py` 脚本固定 `seed=42`、非空壳且通过 `ast.parse`；非 `"success"` 态已如实披露 `limits` 与 `uncertainty` |
