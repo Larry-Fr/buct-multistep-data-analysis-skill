@@ -2,10 +2,11 @@
 """Pure-stdlib data, SQLite, encoding, environment, and output_contract probe."""
 from __future__ import annotations
 
-import csv, hashlib, importlib.metadata, importlib.util, json, math, os, platform, re, sqlite3
+import csv, importlib.metadata, importlib.util, json, math, os, platform, re, sqlite3
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from stage_ledger import sha256_file
 
 SCHEMA_META_KEYS = frozenset({
     "$schema", "$id", "$defs", "definitions", "properties", "required",
@@ -69,13 +70,6 @@ def probe_encoding(raw: bytes) -> tuple[str, str, bool, bool]:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace"), "utf-8-replace", False, True
-
-def sha256_file(path: Path | str) -> str:
-    h = hashlib.sha256()
-    with Path(path).open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 def load_json_sig(path: Path | str) -> Any:
     return json.loads(probe_encoding(Path(path).read_bytes())[0].lstrip("\ufeff"))
@@ -261,15 +255,21 @@ def _detect_delimiter(body: list[str], default: str) -> str:
 
 def probe_delimited_table(path: Path) -> dict[str, Any]:
     text, enc, has_bom, has_rep = probe_encoding(path.read_bytes())
-    lines = text.splitlines()
+    lines = text.splitlines(keepends=True)
     preamble = 0
     while preamble < len(lines) and (not lines[preamble].strip() or lines[preamble].lstrip().startswith("#")):
         preamble += 1
     body = lines[preamble:]
     delim = "\t" if path.suffix.lower() == ".tsv" else (_detect_delimiter(body, ",") if body else ",")
-    parsed = list(csv.reader(body, delimiter=delim)) if body else []
-    headers, data_rows = ([h.strip() for h in parsed[0]] if parsed else []), (parsed[1:] if len(parsed) > 1 else [])
-    ragged = [i + preamble + 2 for i, r in enumerate(data_rows) if len(r) != len(headers)]
+    reader = csv.reader(body, delimiter=delim)
+    headers = [h.strip() for h in next(reader, [])]
+    data_rows, ragged = [], []
+    line = preamble + reader.line_num + 1
+    for row in reader:
+        if len(row) != len(headers):
+            ragged.append(line)
+        data_rows.append(row)
+        line = preamble + reader.line_num + 1
     prof = profile_table(headers, data_rows) if headers else _empty_prof()
     return {"kind": "delimited", "sha256": sha256_file(path), "size_bytes": path.stat().st_size, "encoding": enc, "has_bom": has_bom, "has_replacement_char": has_rep, "delimiter": delim, "preamble_line_count": preamble, "ragged_row_count": len(ragged), "ragged_row_numbers": ragged[:10], "corrupted": False, **prof}
 
@@ -309,10 +309,7 @@ def probe_sqlite_db(path: Path) -> dict[str, Any]:
     info: dict[str, Any] = {"kind": "sqlite", "sha256": sha256_file(path), "size_bytes": path.stat().st_size, "corrupted": False, "tables": []}
     conn: sqlite3.Connection | None = None
     try:
-        try:
-            conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-        except sqlite3.Error:
-            conn = sqlite3.connect(str(path))
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         cur = conn.cursor()
         for tname, obj_type in cur.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
             qname = '"' + tname.replace('"', '""') + '"'

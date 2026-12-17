@@ -2,6 +2,7 @@
 """Pure-stdlib statistical primitives with optional scipy acceleration (seed=42 deterministic)."""
 from __future__ import annotations
 import math, random
+from collections import Counter
 from typing import Any, Sequence
 try:
     from scipy import stats as sp_stats  # type: ignore
@@ -81,18 +82,12 @@ def _t_crit(df: float, level: float = 0.95) -> float:
         lo, hi = (mid, hi) if _t_p_two((mid := 0.5 * (lo + hi)), df) > target else (lo, mid)
     return 0.5 * (lo + hi)
 def _ranks_with_ties(vals: Sequence[float]) -> tuple[list[float], float]:
-    n, order = len(vals), sorted(range(len(vals)), key=lambda i: vals[i])
-    ranks, tie_sum, i = [0.0] * n, 0.0, 0
-    while i < n:
-        j = i + 1
-        while j < n and vals[order[j]] == vals[order[i]]:
-            j += 1
-        avg, t = 0.5 * (i + 1 + j), j - i
-        tie_sum += (t ** 3 - t) if t > 1 else 0.0
-        for k in range(i, j):
-            ranks[order[k]] = avg
-        i = j
-    return ranks, tie_sum
+    mid, tie_sum, offset = {}, 0, 0
+    for x, count in sorted(Counter(vals).items()):
+        mid[x] = offset + (count + 1) / 2
+        tie_sum += count**3 - count
+        offset += count
+    return [mid[x] for x in vals], tie_sum
 def _none_test(note: str, **extra: Any) -> dict[str, Any]:
     return {"method": "none", "statistic": None, "df": None, "p_value": None, "effect_size": None, "effect_metric": "none", "ci_low": None, "ci_high": None, "ci_level": 0.95, "engine": "stdlib", "note": note, **extra}
 def describe_series(vals: Sequence[Any], unit: str = "") -> dict[str, Any]:
@@ -222,17 +217,20 @@ def compare_two_groups(g1: Sequence[Any], g2: Sequence[Any], paired: bool = Fals
         return {"method": meth, "statistic": t_s, "df": df, "p_value": _t_p_two(abs(t_s), df), "estimate": md, "estimate_metric": "mean_diff", "effect_size": gv, "effect_metric": "hedges_g", "ci_low": md - tc * se, "ci_high": md + tc * se, "ci_level": 0.95, "assumption_checks": {"normality_g1": n1, "normality_g2": n2, "homogeneity": homo}, "engine": "stdlib"}
     return {**_mwu(x1, x2, seed), "assumption_checks": {"normality_g1": n1, "normality_g2": n2, "homogeneity": homo}, "engine": "stdlib"}
 def adjust_pvalues(p_values: Sequence[float], method: str = "bh") -> list[float]:
-    """Adjust p-values for multiple testing ('bh'/'fdr_bh' or 'holm')."""
-    ps = [_clamp_p(float(p)) for p in p_values]
-    if not (m := len(ps)):
-        return []
+    """Adjust one family. Never silently substitute another correction."""
+    method, ps = method.lower(), list(map(float, p_values))
+    if method not in {"holm", "bh", "fdr_bh", "bonferroni"} or any(not 0 <= p <= 1 for p in ps):
+        raise ValueError("expected finite probabilities and holm, bh, fdr_bh or bonferroni")
+    m = len(ps)
+    if method == "bonferroni":
+        return [min(1.0, m*p) for p in ps]
     order, adj = sorted(range(m), key=lambda i: ps[i]), [0.0] * m
-    if method.lower() == "holm":
+    if method == "holm":
         prev = 0.0
         for r, idx in enumerate(order):
             adj[idx] = max(ps[idx], prev := max(prev, min(1.0, (m - r) * ps[idx])))
         return adj
-    nxt = 1.0
+    nxt = max(ps, default=1.0)
     for r in range(m - 1, -1, -1):
         adj[order[r]] = max(ps[order[r]], nxt := min(nxt, min(1.0, ps[order[r]] * m / (r + 1))))
     return adj
@@ -245,7 +243,7 @@ def _kw_stat(gs: Sequence[Sequence[float]]) -> tuple[float, int, float, float]:
     h_raw = (12.0 / (n_tot * (n_tot + 1.0))) * h_raw - 3.0 * (n_tot + 1.0)
     denom = 1.0 - tie_sum / (n_tot ** 3 - n_tot) if n_tot > 1 else 1.0
     h, df = max(0.0, h_raw / denom if denom > 1e-12 else 0.0), len(gs) - 1
-    return h, df, _chi2_p(h, df), min(1.0, max(0.0, (h - df + 1.0) / (n_tot - df)) if n_tot > df else 0.0)
+    return h, df, _chi2_p(h, df), min(1.0, h / (n_tot - 1))  # rank epsilon squared
 def _sums_of_squares(groups, grand):
     means = [math.fsum(g) / len(g) for g in groups]
     return math.fsum(len(g) * (m - grand) ** 2 for g, m in zip(groups, means)), math.fsum((x - m) ** 2 for g, m in zip(groups, means) for x in g)
@@ -253,13 +251,22 @@ def _om2(sub: Sequence[Sequence[float]]) -> tuple[float, float, float, float]:
     nt, gm = sum(len(g) for g in sub), math.fsum(x for g in sub for x in g) / sum(len(g) for g in sub)
     ssb, ssw = _sums_of_squares(sub, gm)
     msw = ssw / max(1, nt - len(sub))
-    return ((ssb / (len(sub) - 1)) / msw if msw > 1e-30 else 0.0), float(len(sub) - 1), float(nt - len(sub)), max(0.0, min(1.0, (ssb - (len(sub) - 1) * msw) / max(1e-30, ssb + ssw + msw)))
-def compare_multi_groups(groups: dict[str, Sequence[Any]] | Sequence[Sequence[Any]], posthoc_correction: str = "holm", seed: int = 42) -> dict[str, Any]:
+    total = ssb + ssw + msw
+    return ((ssb / (len(sub) - 1)) / msw if msw else 0.0), float(len(sub) - 1), float(nt - len(sub)), max(0.0, (ssb - (len(sub) - 1) * msw) / total) if total else 0.0
+def compare_multi_groups(groups: dict[str, Sequence[Any]] | Sequence[Sequence[Any]], posthoc_correction: str | None = None, seed: int = 42) -> dict[str, Any]:
     """Route One-way ANOVA / Welch ANOVA / Kruskal-Wallis with post-hoc & 95% CI."""
     cmap = [(str(k), _clean(v)) for k, v in (groups.items() if isinstance(groups, dict) else [(f"G{i}", g) for i, g in enumerate(groups)])]
     if len(cmap) < 2 or any(len(v) < 2 for _, v in cmap):
         return _none_test("requires >= 2 groups with n >= 2", df1=None, df2=None, pairwise_results=[], assumption_checks={})
+    automatic = posthoc_correction is None
+    posthoc_correction = "holm" if automatic else posthoc_correction.lower()
+    adjust_pvalues([], posthoc_correction)
+    # A common binary rescaling preserves ranks and all dimensionless statistics.
+    shift = -math.frexp(max(abs(x) for _, g in cmap for x in g))[1]
+    cmap = [(key, [math.ldexp(x, shift) for x in g]) for key, g in cmap]
     gs, names = [v for _, v in cmap], [nm for nm, _ in cmap]
+    if min(map(min, gs)) == max(map(max, gs)):
+        return _none_test("all values tied", df1=None, df2=None, pairwise_results=[], assumption_checks={})
     norms, homo = {k: check_normality(v) for k, v in cmap}, check_homogeneity(gs)
     summaries = [_mean_sd(g) for g in gs]
     all_norm, any_var = all(n["passed"] is True for n in norms.values()), any(sd > 0.0 for _, sd in summaries)
@@ -269,24 +276,30 @@ def compare_multi_groups(groups: dict[str, Sequence[Any]] | Sequence[Sequence[An
         f_stat, df1, df2, eff = _om2(gs)
         is_homo = homo["passed"] is True
         if not is_homo:
-            ws = [len(g) / max(1e-30, sd ** 2) for g, (_, sd) in zip(gs, summaries)]
+            ws = [len(g) / sd ** 2 for g, (_, sd) in zip(gs, summaries)]
             w_sum = math.fsum(ws)
             m_w = math.fsum(w * mean for w, (mean, _) in zip(ws, summaries)) / w_sum
             lam = math.fsum(((1.0 - w / w_sum) ** 2) / (len(g) - 1) for w, g in zip(ws, gs))
             f_stat, df2 = (math.fsum(w * (mean - m_w) ** 2 for w, (mean, _) in zip(ws, summaries)) / (k - 1)) / (1.0 + 2.0 * (k - 2) * lam / (k * k - 1)), max(1.0, (k * k - 1) / max(1e-12, 3.0 * lam))
         pv, meth, eff_m = _f_p(f_stat, df1, df2), "oneway_anova" if is_homo else "welch_anova", "omega_squared"
         boots = sorted(_om2([[rng.choice(g) for _ in range(len(g))] for g in gs])[3] for _ in range(300))
-        sp_w = math.sqrt(max(1e-30, math.fsum((len(g) - 1) * sd ** 2 for g, (_, sd) in zip(gs, summaries)) / (n_tot - k)))
-        q_name, fb_name, raw_ps = ("tukey_hsd", "pooled_pairwise_t_holm", []) if is_homo else ("games_howell", "welch_pairwise_t_holm", [])
+        sp_w = math.sqrt(math.fsum((len(g) - 1) * sd ** 2 for g, (_, sd) in zip(gs, summaries)) / (n_tot - k))
+        has_q = has_q and automatic
+        q_name, fb_name, raw_ps = ("tukey_hsd", "pooled_pairwise_t_", []) if is_homo else ("games_howell", "welch_pairwise_t_", [])
+        fb_name += posthoc_correction
         for i, j in pairs:
             (m1, s1), (m2, s2) = summaries[i], summaries[j]
             v1, v2 = s1 * s1 / len(gs[i]), s2 * s2 / len(gs[j])
-            t_v, df_ij = ((m1 - m2) / (sp_w * math.sqrt(1.0 / len(gs[i]) + 1.0 / len(gs[j]))), df2) if is_homo else ((m1 - m2) / math.sqrt(max(1e-30, v1 + v2)), ((v1 + v2) ** 2) / max(1e-30, v1 * v1 / (len(gs[i]) - 1) + v2 * v2 / (len(gs[j]) - 1)))
+            if is_homo:
+                t_v, df_ij = (m1-m2) / (sp_w * math.sqrt(1/len(gs[i]) + 1/len(gs[j]))), df2
+            else:
+                t_v = (m1-m2) / math.sqrt(v1+v2)
+                df_ij = 1 / ((v1/(v1+v2))**2/(len(gs[i])-1) + (v2/(v1+v2))**2/(len(gs[j])-1))
             raw_ps.append(pr := _t_p_two(abs(t_v), df_ij))
-            pw.append({"comparison": f"{names[i]} vs {names[j]}", "method": q_name if has_q else fb_name, "statistic": t_v, "df": df_ij, "p_value": pr, **({"p_adj": _clamp_p(float(sp_stats.studentized_range.sf(abs(t_v) * math.sqrt(2.0), k, df_ij))), "correction_method": q_name} if has_q else {"fallback_note": f"studentized_range unavailable; used {fb_name}"})})
+            pw.append({"comparison": f"{names[i]} vs {names[j]}", "method": q_name if has_q else fb_name, "statistic": t_v, "df": df_ij, "p_value": pr, **({"p_adj": _clamp_p(float(sp_stats.studentized_range.sf(abs(t_v) * math.sqrt(2.0), k, df_ij))), "correction_method": q_name} if has_q else {"fallback_note": f"used {fb_name}"})})
         if not has_q:
-            for row, pa in zip(pw, adjust_pvalues(raw_ps, "holm")):
-                row["p_adj"], row["correction_method"] = pa, "holm"
+            for row, pa in zip(pw, adjust_pvalues(raw_ps, posthoc_correction)):
+                row["p_adj"], row["correction_method"] = pa, posthoc_correction
     else:
         f_stat, df_kw, pv, eff = _kw_stat(gs)
         df1, df2, meth, eff_m = float(df_kw), None, "kruskal_wallis", "epsilon_squared"

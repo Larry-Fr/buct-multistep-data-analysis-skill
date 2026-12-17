@@ -1,46 +1,45 @@
 ---
 name: scientific-multistep-analysis
-description: 科研多步骤数据分析。处理 CSV、TSV、JSON、SQLite 的字段单位对齐、清洗、配对或分组统计、可视化和报告数字回填。支持 Python 复跑、阶段检查点和失败恢复。Multistep scientific data analysis, reproducible reporting and recovery.
+description: 科研多步骤数据分析。处理 CSV、TSV、JSON 和 SQLite，完成字段与单位对齐、清洗留痕、分组与配对统计、可视化及报告回填，交付可复算代码和失败恢复证据。Reproducible scientific analysis, plots and reports.
 ---
 
-# 从原始数据到可复算报告
+# 从原始记录到可复算报告
 
-## 先锁定交付要求
-读取 /input/task.md、case.json、字典和实际文件。容器中使用以下路径，本地按挂载位置替换。Python 3.11+，脚本仅依赖标准库。
+## 读题和取数
+读 /input/task.md、case.json、字典及实际材料。先确定独立观测单位、分析范围、主估计的方向和单位、必交文件与 output_contract。禁止用内置同名数据替代。原始输入只读。
+容器用以下命令。其他环境按实际位置替换路径。Python 3.11+，标准库可运行。
 ```bash
 KIT=/skills/weekly-skill/scripts/pipeline_kit.py
-python3 -B "$KIT" inspect --input /input --work /app/work --out /app/work/inspect.json
+python3 -B "$KIT" inspect --input /input --work /app/work --out /app/work/inspect.json --portable /app/output
 ```
-先看 output_contract、risk_alerts、表头及抽样，再决定读法。探针结果是线索，不能替代全量核对。输入不写入，禁止用内置数据或预制答案。
-列出题目要求的结果、单位和证据。先保存可用的部分结果并标记 partial，完成后更新。输出在 /app/output，过程在 /app/work。
-任务未指定状态枚举时，完成用 `success`，不要用 `ok` 或 `complete`。未完成用 `partial`、`needs_review` 或 `failed`。
-result.json 保留 case_id、原契约要求、status、sources、uncertainty 和 change_records。不要复制 Schema 定义。路径从 result.json 所在目录算起，如 reports/main.md。无明确格式才查 FORMAT.md。
+完整字段、表名、编码和风险在 inspect.json。抽样只供定位，核对全量主表。--portable 复制三个可随成品重跑的模块，遇同名改动会停下。简单查询或不允许额外文件时省略此参数，用原生脚本。
 
-## 用一个可重跑 Python 脚本完成任务
-脚本放到输出目录，说明从哪里运行，使用相对位置或参数定位输入。只执行题目需要的阶段。分析本身须可脱离 Skill 复跑，检查点可在外层调用。
-1. 核对编码、缺失标记、主键唯一性、两侧未匹配行、单位与重复测量。数字逗号含义不明时查数据字典，保留原值。
-2. 逐条记录来源行或键、原值、修改值及原因。不要把 ND 或缺失填 0。记录每次过滤前后行数，区分观测数和独立样本数。
-3. 先按 ID 配对再计算差值，记录方向、有效 n 和排除原因。按题意选择描述或推断统计。需要检验时查 references/pipeline_rules.md，可选用 stat_methods.py。
-4. 如需图，用同一份计算表绘制，保留源数据及单位、误差定义。无绘图库时可用标准库生成数据驱动 SVG。不得声称已目视检查未看的图。
-5. 将数值存入一个统计对象，报告、结果和图都从该对象及其源表生成。交付前按原始数据独立复核关键数值。
-
-## 在脚本内登记实际产物
-将 Skill 的 scripts 目录加入 sys.path 后按需调用。下面示意在已写出 clean.csv 后登记，不要硬编码示例行数。
+## 只写本题需要的分析
+把入口脚本放进输出目录。用 Python 处理本题的清洗、字段映射和科学解释。不要重写下列已有功能或另建工作流。
+- 按原始键或行号保留原值、终值、规则、排除理由和前后计数。标明真零、缺失、检出限和不可换算值。相同测量不等于重复样本。
+- 多表先查两侧键、版本和未匹配记录，再核对连接前后行数。SQLite 用只读连接，保留实际 SQL，勿叠加主表、视图和字典。配对按 ID 对齐，再按指定方向相减。
+- 分组描述可直接用以下示例。替换字段和处理规则，按题意选估计量、图和键名。rows 是已清洗的字典列表，每行一个分析单位。
 ```python
-from pipeline_kit import checkpoint
-checkpoint(work, 2, "clean", artifacts=[clean_path.resolve()],
-           n_in=len(raw_rows), n_out=len(clean_rows), note="filter: failed QC")
+from study import Study
+with Study(__file__) as s:  # 自动定位同级 input/ 或 /input，可传 src= 和 work=
+    raw = s.csv("measurements.csv")  # 字符串 ID，自动识别 TSV，支持 delimiter= 和 encoding=
+    rows = [r for r in raw if r["reading"] != "ND"]
+    excluded = [r["sample"] for r in raw if r["reading"] == "ND"]
+    g = s.grouped(rows, by="arm", value="reading", key="sample", unit="mg/L",
+                  n_in=len(raw), rule="filter: ND", title="Concentration")
+    text = f"# Concentration\n\n{s.table}\n\nND excluded: {len(excluded)}. Descriptive only."
+    s.finish(dict(groups=g, change_records=[dict(rule="ND", ids=excluded)],
+                  uncertainty=["No causal inference"]), text)
 ```
-每个阶段一次调用，使用同一任务专用 work。相对产物路径以 work 为根。登记后不要覆盖上游文件。仅在确实失败时记录回退，例如
-```python
-checkpoint(work, 3, "analysis", status="rolled_back", rollback_to=2, note="QC filter omitted")
-```
-按返回的 resume_stage 从阶段 2 重算并重新登记受影响的下游。回退保留历史，不会替你执行分析。输入改变或换任务请使用新工作目录。命令行等价调用见 FORMAT.md。
+- grouped 写 clean.csv、groups.csv 和均值 ± 样本 SD 的 means.svg，可用 clean=、table=、figure= 改名。传 figure=None 禁用图。仅在键应唯一时传 key。分组键为字符串，值含 n、mean、sd、median、q1、q3、min、max、iqr、outliers。组内 1.5 IQR 只标记。空组、非有限值和未解析单位须先处理。
+- s.values 是各组数列。需要秩检验时用 from study import kruskal，kruskal(s.values) 返回 h、df、p、epsilon_squared。其他推断见 references/pipeline_rules.md。按设计说明假设、效应大小和不确定性，不因检验显著而宣称因果。
+- s.write_csv(name, rows) 写非空明细。s.finish(result, text, report="report.md", extras=[]) 写报告和 result.json，登记附加文件名。默认补 case_id、status、sources、script_path、report_path 及已有 clean_path、figure_path。封闭契约传 exact=True 并给完整对象。原键名、层级和状态枚举优先，路径相对 result.json。保留 uncertainty、change_records。例子与自定义流水线见 FORMAT.md。
 
-## 只读审计后交付
+## 运行和交付
+先保存可用的部分结果，实际执行脚本。报告、表和图取自同一计算对象。回原始记录独立复核主数字、分母、单位、对照方向和图中误差含义，检查脚本脱离工作目录能否复跑。
 ```bash
+python3 -B /app/output/run.py
 python3 -B "$KIT" audit --input /input --output /app/output --work /app/work --report /app/work/audit_report.json
 ```
-若无法运行 Python，仍用可用工具核实关键数值，保留可复跑脚本，在 uncertainty 列明未执行的检查，不得虚报通过。
-退出码 1 时按 errors 修复根因后再检查，最多两轮。warnings 只用于复核。检查路径、脚本在干净目录能否重跑、数字和样本是否一致。
-不能完成时保留有效文件，使用 partial、needs_review 或 failed 并写明 limits 和 uncertainty。审计通过不能代替科学判断。
+Study 已自动登记阶段，无需重复登记。交付后可运行 python3 -B /app/output/study.py /input 查出最早过期阶段。修正原因并重算受影响的下游。审计只查一致性，不能证明科学结论。
+errors 最多修复两轮，warnings 只复核。材料缺失、无法判断、执行失败分开写明。保留已生成的有效文件，无法运行时标明未执行项。契约未指定时用 success、partial、needs_review 或 failed，未完成要写明影响和限制。

@@ -1,11 +1,15 @@
 """Append-only stage history, recovery checks and a small JSON contract validator."""
+import hashlib
 import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from data_probe import sha256_file
+
+def sha256_file(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def replay(records):
@@ -49,7 +53,7 @@ def problems(live, work):
 
 
 def checkpoint(work, stage, name, *, status="completed", artifacts=(), n_in=None,
-               n_out=None, rollback_to=None, note=""):
+               n_out=None, rollback_to=None, note="", allow_empty=False):
     """Relative artifacts resolve against work. Pass absolute paths for outputs."""
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -69,7 +73,7 @@ def checkpoint(work, stage, name, *, status="completed", artifacts=(), n_in=None
     entries, missing = [], []
     for raw in ([artifacts] if isinstance(artifacts, (str, Path)) else artifacts):
         p = (work / raw).resolve()
-        ok = p.is_file() and p.stat().st_size > 0
+        ok = p.is_file() and (p.stat().st_size > 0 or (stage == 1 and allow_empty))
         if not ok:
             missing.append(str(raw))
         entries.append(dict(path=str(raw), resolved_path=str(p), exists=ok,

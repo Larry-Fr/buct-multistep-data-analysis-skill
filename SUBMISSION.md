@@ -1,81 +1,54 @@
-# 科研多步骤数据分析 Skill v2
+# 科研多步骤数据分析 Skill v3
 
 ## 好任务
 
-同一个受试者的两次检测可能用了不同单位。按行相减会把不同人配成一对，漏掉缺失标记又会把有效样本数报大。科研人员需要能追溯到原始行的结论，也需要知道修改一条清洗规则后哪些产物必须重算。
-
-本工具适用于 CSV、TSV、JSON、SQLite 的分析和复核。用户提供原始材料、字段字典和分析目标。Agent 根据任务编写可复跑脚本，说明配对、单位、缺失、统计和图表口径，保留过程文件及证据。工具不代替领域判断，也不从汇总表推造个体数据。
+一次检测可能有多个标签版本，两个相同读数也可能来自独立实验。错选连接键或误删一行，图表和结论就会一起偏移。研究人员需要知道哪些样本进入了比较、每个数字怎样算出，以及数据变化后哪些结果已过期。
 
 ## 好作品
 
-Python 3.11+，无需安装第三方依赖。将目录作为 Skill 加载，入口见 SKILL.md。可用时使用 SciPy 辅助统计。图件由分析脚本生成。脚本和文档均随版本提供。
+将本目录作为 Skill 加载。输入为任务说明、case.json、原始表或 SQLite 库及数据字典。使用 Python 3.11+，基本流程只需标准库。可选 SciPy 会影响部分推断方法，报告中应保留实际方法和版本。
 
-- `pipeline_kit.py inspect` 汇总输入、编码、表结构和输出要求。`data_probe.py` 将无法确定的小数逗号标记为待核对，保留原值。
-- `stat_methods.py` 提供可选统计方法。配对前须由调用方按 ID 对齐。配对非参数估计在样本量不超过 1000 时使用 Walsh 均值的中位数，更大的样本明确标为差值中位数。请读取返回的估计量名称和区间。
-- `stage_ledger.py` 管理检查点。调用 `pipeline_kit.checkpoint` 在脚本中登记各阶段的真实产物。回退使目标及其下游失效。按 `resume_stage` 重新计算并登记，不能仅更新状态。保留历史记录及哈希，旧文件的内容须由调用方另存版本。同一个工作目录仅用一个写入者。
-- `pipeline_kit.py audit` 检查声明路径、必要字段、计数、脚本和检查点，调用 `media_probe.py` 检查媒体格式。它只抽查报告数字，不验证全部统计假设。完整核对仍需复算。常用 Schema 子集见 FORMAT.md。
+1. 按 SKILL.md 运行 inspect。核对字典、分析单位、主表、版本、配对和异常规则。探针只提示风险，不能决定哪个重复记录应删除。
+2. 用本题的 Python 脚本清洗并解释数据。分组分析可用 --portable，随成品复制三个模块。Study 从同一批记录生成清洗表、分组统计、均值与样本标准差图、报告表格和逐阶段文件摘要。报告正文与业务字段由调用者填写。配对或其他图型见 references/pipeline_rules.md。
+3. 运行入口和 audit，独立复算主结果。审计检查契约、文件、阶段和部分数字。核对哈希只能发现文件变化，不能验证统计设计。严格限制附加文件时省略 --portable，采用 FORMAT.md 的自定义阶段。
+4. 交接后用 study.py 定位最早变化的阶段。修正原因后运行入口从头重建。中断时查看 result.json 中的部分结果和 work/checkpoints.json。自定义流程可用 checkpoint 回退，须实际重算失效的下游。保留原始输入和全部交付 Python 文件。
 
-### 可运行的最小示例
+### 最小调用示例
 
-以下仅演示接口。将代码保存到 Skill 根目录的临时脚本并用 Python 运行。示例输入含两个数和一个缺失值，单位相同。真实任务请换成实际文件和字典。
+在空目录建立 input/case.json，内容为 `{"case_id":"demo"}`。将以下示例保存为 input/measurements.csv。sample 是字符串样本号，arm 是组别，reading 单位为 mg/L。仅本例规定 ND 不纳入计算。
 
-```python
-import csv, json, subprocess, sys, tempfile
-from pathlib import Path
-from statistics import mean
-
-scripts = Path("scripts").resolve()
-sys.path.insert(0, str(scripts))
-from pipeline_kit import checkpoint
-
-with tempfile.TemporaryDirectory() as tmp:
-    root = Path(tmp)
-    src, work, out = [root / name for name in ("input", "work", "output")]
-    for folder in (src, work, out):
-        folder.mkdir()
-    (src / "case.json").write_text(json.dumps({"case_id": "demo"}))
-    raw = src / "readings.csv"
-    raw.write_text("mg\n2\nNA\n4\n")
-    cmd = [sys.executable, "-B", str(scripts / "pipeline_kit.py")]
-    common = ["--input", str(src), "--work", str(work)]
-    subprocess.run(cmd + ["inspect", *common], check=True)
-    with raw.open() as f:
-        rows = list(csv.DictReader(f))
-    checkpoint(work, 1, "read", artifacts=[raw], n_out=len(rows))
-    kept = [float(row["mg"]) for row in rows if row["mg"] != "NA"]
-    clean = work / "clean.json"
-    clean.write_text(json.dumps(kept))
-    checkpoint(work, 2, "filter", artifacts=[clean], n_in=len(rows),
-               n_out=len(kept), note="filter: exclude NA")
-    stats = {"n": len(kept), "mean_mg": mean(kept)}
-    table = out / "stats.json"
-    table.write_text(json.dumps(stats))
-    checkpoint(work, 3, "mean", artifacts=[table], n_out=len(kept))
-    report = out / "report.md"
-    report.write_text("n={n}, mean={mean_mg} mg".format(**stats))
-    checkpoint(work, 5, "report", artifacts=[report])
-    result = dict(case_id="demo", status="success", sources=[raw.name],
-                  change_records=[{"line": 3, "reason": "NA"}],
-                  uncertainty=["Descriptive only"], stats_path=table.name,
-                  report_path=report.name, **stats)
-    (out / "result.json").write_text(json.dumps(result))
-    subprocess.run(cmd + ["audit", *common, "--output", str(out)], check=True)
-    print(report.read_text())
+```csv
+sample,arm,reading
+001,A,2
+002,A,4
+003,B,ND
+004,B,0
+005,B,4
 ```
 
-示例末行输出为 `n=2, mean=3.0 mg`。该任务不要求图件，因此跳过阶段 4。示例临时目录自动释放，正式分析应使用持久目录。
+将 KIT 替换成 scripts/pipeline_kit.py 的实际路径。先执行第一条命令，再把 SKILL.md 中唯一的 Python 示例保存为 output/run.py，继续执行余下命令。
+
+```bash
+python -B KIT inspect --input input --work work --out work/inspect.json --portable output
+python -B output/run.py
+python -B KIT audit --input input --work work --output output --report work/audit.json
+python -B output/study.py input
+```
+
+示例输出中，clean.csv 保留 4 行，包括真零。result.json 的 groups.A.mean 为 3，groups.B.mean 为 2，change_records 记录排除的 003。report.md、groups.csv 和 means.svg 来自同一次计算。将 004 改为 2 后，核验应提示阶段 1 发生变化。重跑入口后 B 组均值应为 3。
 
 ## 好效果
 
-v1 的本地脚本用预设错误构造对照，不能据此估计真实 Agent 增益。v2 分开评估审计能力、端到端复跑和独立 Agent 的实际交付。
+本地使用 UCI Iris、Wine 和 Concrete 全量记录，自拟了并列秩检验、多版本连接和 SQLite 重复记录敏感性分析三个任务。Wine 加入本地模拟的修订、混合单位和质控异常。每组每题独立运行三次，同轮输入、模型设置、Python 标准库和工具权限一致。以下是实测对照，不能推算平台得分。
 
-
-| 本地条件 | 样本量和主结果正确 | 原始输入独立复跑 | 改值后结果随之更新 | 耗时中位数 | 工具事件中位数 |
+| 条件 | 原始交付、独立复跑、改值复跑各通过 | 耗时中位数 | 工具调用中位数 | 输出 token 中位数 | 文件摘要完整 |
 |---|---:|---:|---:|---:|---:|
-| 无 Skill | 9/9 | 7/9 | 7/9 | 75.11 秒 | 7 |
-| v1 | 9/9 | 9/9 | 9/9 | 90.42 秒 | 10 |
-| v2 候选版 | 9/9 | 9/9 | 9/9 | 83.08 秒 | 9 |
+| 无 Skill | 9/9 | 222.40 秒 | 8 | 9201 | 5/9 |
+| v2 | 9/9 | 213.63 秒 | 10 | 8615 | 6/9 |
+| v3 | 9/9 | 146.24 秒 | 7 | 5634 | 9/9 |
 
-本地 Codex 独立会话使用相同的三个自建任务，每组每题重复三次。子会话调用 Python 受限，多次用 PowerShell 生成结果，再在主机独立执行脚本。因此不能直接推断 DeepSeek Harness 上的增益。无 Skill 组两次依赖输出目录旧快照，补回快照后能复现原值。v2 候选版维持了 v1 的复算表现，按案例和轮次配对，9 次中有 7 次快于 v1，但仅 2 次快于无 Skill。未观察到主结果正确率提升。
+逐行复算样本、组别、主估计和统计量，核对报告与图中均值及样本 SD。三组主结果均正确。按任务与轮次配对，v3 在 9 次中都快于另两组。相对无 Skill，耗时中位数下降 34.2%，入口代码字节数中位数下降 46.1%。未缓存输入 token 中位数从 24431 增至 30903，含复用模块的交付 Python 总量中位数从 19659 增至 63890 字节。
 
-另用 12 个针对已知问题的本地审计用例检查误报与漏报，v1 判对 4 个，v2 判对 12 个。用例覆盖路径、回退、过期哈希、嵌套类型、可选属性和正常交付。此结果只衡量审计器。发布版补充了成功状态说明与审计保护，经回归验证，尚未重新做整组 Agent 对照。
+文件摘要完整指交付中能找到原始数据、入口、清洗表、图、报告及主结果的 SHA-256。各组均可手工核对已有摘要。另在 v3 的 9 个交付副本中逐一改动原始数据、代码、清洗表、统计表、图、报告和主结果，随交付的核验器在 63 次测试中均定位到对应阶段，不执行分析或修改文件。这项故障注入只验证定位能力。
+
+对照使用本地 Codex，计时为首次操作至最后检查。每次均低于 900 秒。日志可见每次 7 至 12 个用量事件，官方模型请求数未测。没有访问正式案例或平台白板。三题都适合分组分析，其他任务的增益仍需验证。
