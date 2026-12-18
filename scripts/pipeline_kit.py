@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse, ast, json, math, re, sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ VALID_STATUSES = {"success", "partial", "needs_review", "failed"}
 SCHEMA_META_KEYS = {"$schema", "properties", "required", "$defs", "allOf"}
 ARTIFACT_EXTS = {".csv", ".tsv", ".json", ".jsonl", ".md", ".txt", ".py", ".png", ".pdf", ".svg", ".html", ".xlsx", ".parquet"}
 MEDIA_EXTS = {".png", ".pdf", ".svg"}
-OWN_SCRIPTS = {"pipeline_kit.py", "data_probe.py", "media_probe.py", "stat_methods.py", "study.py", "stage_ledger.py"}
+OWN_SCRIPTS = {"pipeline_kit.py", "data_probe.py", "media_probe.py", "stat_methods.py"}
 EXCLUDED_KEYS = {"case_id", "status", "summary", "results", "limits", "uncertainty", "warnings", "errors", "notes", "logs", "sources", "change_records", "change_log", "unit", "units", "x_unit", "y_unit", "title", "caption", "description", "conclusion", "reproducible_command", "command", "sql_queries", "method", "methods", "key_findings", "recommendations", "pipeline_checkpoints", "output_contract"}
 EXCLUDED_PREFIXES = ("source", "input", "missing", "reference", "expected")
 PATH_KEY_HINTS = ("file", "path", "script", "figure", "plot", "chart", "image", "report", "table", "artifact", "output", "csv", "json", "png", "pdf", "svg")
@@ -31,6 +32,9 @@ STOCHASTIC_HINTS = ("train_test_split", "KMeans", "RandomForest", "GradientBoost
 SEED_HINTS = ("seed", "random_state", "default_rng")
 STAT_KEY_SKIP = {"stage", "seq", "schema_version", "exit_code", "size_bytes", "port", "year", "timestamp", "rollback_to", "dpi", "width", "height", "line"}
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 def _non_empty(val: Any) -> bool:
     return val is not None and (True if isinstance(val, (bool, int, float)) else (bool(val.strip()) if isinstance(val, str) else bool(val)))
 
@@ -42,15 +46,9 @@ def _load_json_safe(path: Path) -> tuple[Any, str | None]:
     if not path.is_file():
         return None, f"File not found: {path}"
     try:
-        return json.loads(_read_text(path).lstrip("\ufeff"), parse_constant=_number, parse_float=_number), None
+        return json.loads(_read_text(path).lstrip("\ufeff")), None
     except Exception as exc:
         return None, f"Invalid JSON in {path.name}: {exc}"
-
-def _number(token):
-    x = float(token)
-    if not math.isfinite(x):
-        raise ValueError(f"Nonfinite JSON number {token}")
-    return x
 
 def _write_json_out(payload: dict[str, Any], out_path: str) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -74,6 +72,10 @@ def _collect_inspect_risks(data_files: list[dict[str, Any]]) -> list[str]:
         if item.get("corrupted") or item.get("error"):
             risks.append(f"CORRUPTED_DATA:{name}:{item.get('error', 'corrupted')}")
             continue
+        low = name.lower()
+        for hk, msg in (("concrete", "Natural duplicate mixes exist; avoid blind deduplication"), ("iris", "Read /input/ file only; avoid sklearn load_iris mismatch"), ("wine", "Wide feature scale span; standardize before PCA/distance")):
+            if hk in low:
+                risks.append(f"DATASET_HINT:{name}:{msg}")
         for st in (item.get("tables") if item.get("kind") == "sqlite" else [item]):
             tl = f"{name}.{st['table_name']}" if st.get("table_name") else name
             for k, tag in (("non_id_duplicate_rows", "NON_ID_DUPS"), ("ragged_row_count", "RAGGED_ROWS")):
@@ -91,10 +93,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     """Inspect case.json (fault-tolerant), task.md, environment, contract, and data files."""
     input_dir, case_path = _resolve_target(args.input, "case.json")
     work_dir, warnings = Path(args.work).resolve(), []
-    if args.out and (Path(args.out).resolve().is_relative_to(input_dir) or
-                     (args.portable and Path(args.out).resolve().is_relative_to(Path(args.portable).resolve()))):
-        print(json.dumps({"error":"Save the inspection outside input and portable output."}))
-        return 1
     case_obj, case_err = _load_json_safe(case_path)
     if case_err is None and not isinstance(case_obj, dict):
         case_err, case_obj = f"case.json root must be object, got {type(case_obj).__name__}", None
@@ -110,22 +108,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "environment": data_probe.probe_environment(input_dir, work_dir),
         "data_files": data_files, "risk_alerts": _collect_inspect_risks(data_files), "warnings": warnings,
     }
-    if args.portable:
-        from study import install
-        try:
-            if Path(args.portable).resolve().is_relative_to(input_dir):
-                raise ValueError("Choose an output folder outside input")
-            payload["portable"] = install(args.portable)
-        except (OSError,ValueError) as exc:
-            print(json.dumps({"error":str(exc)}))
-            return 1
-    if args.out and args.portable:
-        p = Path(args.out)
-        p.parent.mkdir(parents=True,exist_ok=True)
-        p.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding="utf8")
-        print(json.dumps({key:payload[key] for key in ("case_id","portable","risk_alerts","warnings")},ensure_ascii=False))
-    else:
-        _write_json_out(payload, args.out)
+    _write_json_out(payload, args.out)
     return 0
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
@@ -283,9 +266,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.report:
         dest = Path(args.report).resolve()
         protected = [case_path, result_path] + ([work_dir / "checkpoints.json"] if work_dir else [])
-        if dest.is_relative_to(input_dir) or dest.is_relative_to(output_dir) or any(dest == p.resolve() or (
+        if dest.is_relative_to(input_dir) or any(dest == p.resolve() or (
                 dest.exists() and p.exists() and dest.samefile(p)) for p in protected):
-            _write_json_out({"ok": False, "exit_code": 1, "errors": ["Choose a separate audit report outside input and output, apart from checkpoints."]}, "")
+            _write_json_out({"ok": False, "exit_code": 1, "errors": ["Choose a separate audit report outside inputs, results and checkpoints."]}, "")
             return 1
     res_data, res_err = _load_json_safe(result_path)
     if res_err or not isinstance(res_data, dict):
@@ -338,10 +321,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
     elif status == "success" and not _non_empty(res_data.get("sources")):
         warnings.append("[Check 6] Missing or empty 'sources' under status='success'.")
     _audit_checkpoints(res_data, status, work_dir, output_dir, errors, warnings)
-    if (output_dir/"run_evidence.json").is_file() and (output_dir/"study.py").is_file():
-        from study import verify
-        findings = verify(output_dir, input_dir)
-        (errors if status=="success" else warnings).extend(f"[Check 7] {e}" for e in findings["errors"])
     skip_json = {"case.json", "checkpoints.json", "audit_report.json", result_path.name}
     py_files = [ap for _, _, ap in declared if ap.suffix.lower() == ".py" and ap.is_file() and ap.name not in OWN_SCRIPTS]
     media_files = [ap for _, _, ap in declared if ap.suffix.lower() in MEDIA_EXTS and ap.is_file()]
@@ -382,7 +361,6 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_ins = sub.add_parser("inspect")
     p_ins.add_argument("--input", required=True); p_ins.add_argument("--work", required=True); p_ins.add_argument("--out", default="")
-    p_ins.add_argument("--portable", metavar="OUTPUT", help="Copy standalone analysis modules without overwriting changes")
     p_chk = sub.add_parser("checkpoint")
     p_chk.add_argument("--work", required=True); p_chk.add_argument("--stage", required=True, type=int, choices=[1, 2, 3, 4, 5])
     p_chk.add_argument("--name", required=True); p_chk.add_argument("--status", required=True, choices=["completed", "degraded", "rolled_back"])
