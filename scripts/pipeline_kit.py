@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse, ast, json, math, re, sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +33,8 @@ STOCHASTIC_HINTS = ("train_test_split", "KMeans", "RandomForest", "GradientBoost
 SEED_HINTS = ("seed", "random_state", "default_rng")
 STAT_KEY_SKIP = {"stage", "seq", "schema_version", "exit_code", "size_bytes", "port", "year", "timestamp", "rollback_to", "dpi", "width", "height", "line"}
 
-def _number(token):
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError(f"Nonfinite JSON number {token}")
-    return value
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def _non_empty(val: Any) -> bool:
     return val is not None and (True if isinstance(val, (bool, int, float)) else (bool(val.strip()) if isinstance(val, str) else bool(val)))
@@ -49,7 +47,7 @@ def _load_json_safe(path: Path) -> tuple[Any, str | None]:
     if not path.is_file():
         return None, f"File not found: {path}"
     try:
-        return json.loads(_read_text(path).lstrip("\ufeff"), parse_constant=_number, parse_float=_number), None
+        return json.loads(_read_text(path).lstrip("\ufeff")), None
     except Exception as exc:
         return None, f"Invalid JSON in {path.name}: {exc}"
 
