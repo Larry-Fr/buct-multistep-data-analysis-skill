@@ -2,7 +2,7 @@
 """Pure-stdlib data, SQLite, encoding, environment, and output_contract probe."""
 from __future__ import annotations
 
-import csv, hashlib, importlib.metadata, importlib.util, json, math, os, platform, re, sqlite3
+import csv, hashlib, importlib.metadata, importlib.util, io, json, math, os, platform, re, sqlite3
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -240,13 +240,13 @@ def profile_table(headers: list[str], rows: list[list[Any]], pk_cols: set[str] |
     return {"row_count": n_rows, "col_count": n_cols, "exact_duplicate_rows": exact_dups, "non_id_duplicate_rows": non_id_dups, "duplicate_column_names": dup_cols, "sentinel_counts": dict(sentinels.most_common(15)), "zero_variance_columns": zero_var, "small_sample_warning": n_rows < 3 or any(g["min_group_n"] < 3 for g in grouping), "numeric_scale_span_ratio": scale_ratio, "columns": columns, "candidate_grouping_columns": grouping}
 
 def _detect_delimiter(body: list[str], default: str) -> str:
-    sample_lines = [ln for ln in body[:10] if ln.strip()]
+    sample_lines = body[:10]
     if not sample_lines:
         return default
     best: tuple[tuple[float, int, float], str] | None = None
     for cand in (",", ";", "\t", "|"):
-        counts = [len(next(csv.reader([ln], delimiter=cand))) for ln in sample_lines]
-        if max(counts) <= 1:
+        counts = [len(row) for row in csv.reader(sample_lines, delimiter=cand) if row]
+        if not counts or max(counts) <= 1:
             continue
         mean_c = sum(counts) / len(counts)
         score = (sum((c - mean_c) ** 2 for c in counts) / len(counts), -min(counts), -mean_c)
@@ -255,21 +255,27 @@ def _detect_delimiter(body: list[str], default: str) -> str:
     if best is not None:
         return best[1]
     try:
-        return csv.Sniffer().sniff("\n".join(sample_lines), delimiters=",;\t|").delimiter
+        return csv.Sniffer().sniff("".join(sample_lines), delimiters=",;\t|").delimiter
     except csv.Error:
         return default
 
 def probe_delimited_table(path: Path) -> dict[str, Any]:
     text, enc, has_bom, has_rep = probe_encoding(path.read_bytes())
-    lines = text.splitlines()
+    lines = list(io.StringIO(text, newline=""))
     preamble = 0
     while preamble < len(lines) and (not lines[preamble].strip() or lines[preamble].lstrip().startswith("#")):
         preamble += 1
     body = lines[preamble:]
     delim = "\t" if path.suffix.lower() == ".tsv" else (_detect_delimiter(body, ",") if body else ",")
-    parsed = list(csv.reader(body, delimiter=delim)) if body else []
-    headers, data_rows = ([h.strip() for h in parsed[0]] if parsed else []), (parsed[1:] if len(parsed) > 1 else [])
-    ragged = [i + preamble + 2 for i, r in enumerate(data_rows) if len(r) != len(headers)]
+    reader = csv.reader(body, delimiter=delim)
+    headers = [h.strip() for h in next(reader, [])]
+    data_rows, ragged = [], []
+    line = preamble + reader.line_num + 1
+    for row in reader:
+        if len(row) != len(headers):
+            ragged.append(line)
+        data_rows.append(row)
+        line = preamble + reader.line_num + 1
     prof = profile_table(headers, data_rows) if headers else _empty_prof()
     return {"kind": "delimited", "sha256": sha256_file(path), "size_bytes": path.stat().st_size, "encoding": enc, "has_bom": has_bom, "has_replacement_char": has_rep, "delimiter": delim, "preamble_line_count": preamble, "ragged_row_count": len(ragged), "ragged_row_numbers": ragged[:10], "corrupted": False, **prof}
 
@@ -309,10 +315,7 @@ def probe_sqlite_db(path: Path) -> dict[str, Any]:
     info: dict[str, Any] = {"kind": "sqlite", "sha256": sha256_file(path), "size_bytes": path.stat().st_size, "corrupted": False, "tables": []}
     conn: sqlite3.Connection | None = None
     try:
-        try:
-            conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-        except sqlite3.Error:
-            conn = sqlite3.connect(str(path))
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         cur = conn.cursor()
         for tname, obj_type in cur.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
             qname = '"' + tname.replace('"', '""') + '"'

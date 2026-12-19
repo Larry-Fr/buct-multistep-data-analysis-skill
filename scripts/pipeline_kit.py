@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse, ast, json, math, re, sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +13,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import data_probe  # noqa: E402
 from stage_ledger import checkpoint, replay, problems, validate
 import media_probe  # noqa: E402
+from claim_checks import check_membership, check_report
 
 VALID_STATUSES = {"success", "partial", "needs_review", "failed"}
 SCHEMA_META_KEYS = {"$schema", "properties", "required", "$defs", "allOf"}
@@ -32,8 +32,11 @@ STOCHASTIC_HINTS = ("train_test_split", "KMeans", "RandomForest", "GradientBoost
 SEED_HINTS = ("seed", "random_state", "default_rng")
 STAT_KEY_SKIP = {"stage", "seq", "schema_version", "exit_code", "size_bytes", "port", "year", "timestamp", "rollback_to", "dpi", "width", "height", "line"}
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Nonfinite JSON number {token}")
+    return value
 
 def _non_empty(val: Any) -> bool:
     return val is not None and (True if isinstance(val, (bool, int, float)) else (bool(val.strip()) if isinstance(val, str) else bool(val)))
@@ -46,7 +49,7 @@ def _load_json_safe(path: Path) -> tuple[Any, str | None]:
     if not path.is_file():
         return None, f"File not found: {path}"
     try:
-        return json.loads(_read_text(path).lstrip("\ufeff")), None
+        return json.loads(_read_text(path).lstrip("\ufeff"), parse_constant=_number, parse_float=_number), None
     except Exception as exc:
         return None, f"Invalid JSON in {path.name}: {exc}"
 
@@ -72,10 +75,6 @@ def _collect_inspect_risks(data_files: list[dict[str, Any]]) -> list[str]:
         if item.get("corrupted") or item.get("error"):
             risks.append(f"CORRUPTED_DATA:{name}:{item.get('error', 'corrupted')}")
             continue
-        low = name.lower()
-        for hk, msg in (("concrete", "Natural duplicate mixes exist; avoid blind deduplication"), ("iris", "Read /input/ file only; avoid sklearn load_iris mismatch"), ("wine", "Wide feature scale span; standardize before PCA/distance")):
-            if hk in low:
-                risks.append(f"DATASET_HINT:{name}:{msg}")
         for st in (item.get("tables") if item.get("kind") == "sqlite" else [item]):
             tl = f"{name}.{st['table_name']}" if st.get("table_name") else name
             for k, tag in (("non_id_duplicate_rows", "NON_ID_DUPS"), ("ragged_row_count", "RAGGED_ROWS")):
@@ -181,6 +180,10 @@ def _audit_checkpoints(res_data: dict[str, Any], status: str, work_dir: Path | N
     stages = {r.get("stage") for r in records if isinstance(r.get("stage"), int)}
     if status == "success" and len(stages) < 3:
         warnings.append(f"[Check 7] Only {len(stages)} stage(s) covered in checkpoints: {sorted(stages)}")
+    clean, analysis = live.get(2,{}).get("n_out"), live.get(3,{})
+    count = analysis.get("n_in")
+    if type(clean) is int and type(count) is int and clean != count and not analysis.get("note"):
+        warnings.append(f"[Check 7] stage 3 used {count} rows after cleaning retained {clean}. Verify keys, pairing and exclusions.")
     for idx, rec in enumerate(records):
         n_in, n_out = rec.get("n_in"), rec.get("n_out")
         desc = f"{rec.get('name', '')} {rec.get('note', '')}".lower()
@@ -189,7 +192,7 @@ def _audit_checkpoints(res_data: dict[str, Any], status: str, work_dir: Path | N
         elif isinstance(n_in, int) and isinstance(n_out, int):
             if n_out > n_in and not any(h in desc for h in INFLATE_HINTS):
                 errors.append(f"[Check 7] Unexplained row inflation ({n_in}->{n_out}) at stage {rec.get('stage')} ({rec.get('name')})")
-            elif n_out < n_in and not any(h in desc for h in DROP_HINTS):
+            elif n_out < n_in and not any(h in desc if h!="na" else re.search(r"\bna\b", desc) for h in DROP_HINTS):
                 warnings.append(f"[Check 7] Unexplained row drop ({n_in}->{n_out}) at stage {rec.get('stage')} ({rec.get('name')})")
 
 def _audit_py_script(path: Path, errors: list[str], warnings: list[str]) -> None:
@@ -220,7 +223,7 @@ def _collect_stat_numbers(obj: Any, out: list[tuple[str, float]], key: str = "")
     elif isinstance(obj, list):
         for item in obj[:20]:
             _collect_stat_numbers(item, out, key)
-    elif isinstance(obj, (int, float)) and not isinstance(obj, bool) and math.isfinite(float(obj)):
+    elif type(obj) in (int, float) and abs(obj) <= sys.float_info.max:
         fv = float(obj)
         if not (fv == int(fv) and abs(fv) <= 5):
             out.append((key, fv))
@@ -266,7 +269,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.report:
         dest = Path(args.report).resolve()
         protected = [case_path, result_path] + ([work_dir / "checkpoints.json"] if work_dir else [])
-        if dest.is_relative_to(input_dir) or any(dest == p.resolve() or (
+        if dest.is_relative_to(input_dir) or dest.is_relative_to(output_dir) or any(dest == p.resolve() or (
                 dest.exists() and p.exists() and dest.samefile(p)) for p in protected):
             _write_json_out({"ok": False, "exit_code": 1, "errors": ["Choose a separate audit report outside inputs, results and checkpoints."]}, "")
             return 1
@@ -308,7 +311,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         passes.append(f"[Check 4] status='{status}' validated.")
     declared = _collect_declared_artifacts(res_data, base_dirs)
+    inputs = case_obj.get("input_files") or []
     for k, raw_s, ap in declared:
+        if k.lower().endswith(("revision", "version")) and isinstance(inputs, list) and raw_s in inputs:
+            continue
         if not ap.is_relative_to(output_dir) or not ap.is_file() or ap.stat().st_size == 0:
             errors.append(f"[Check 5] Missing or empty declared file ({k}='{raw_s}'): {ap}")
     passes.append(f"[Check 5] Checked {len(declared)} declared file artifact(s).")
@@ -352,6 +358,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     passes.extend([f"[Check 8] Audited {len(py_files)} Python script(s).", f"[Check 9] Audited {len(media_files)} media file(s)."])
     stats_objs = [so for jf in json_files for so, se in [_load_json_safe(jf)] if se is None and isinstance(so, dict)]
     _audit_report_consistency(report_files, stats_objs or [res_data], warnings)
+    for path in report_files:
+        issues, notes = check_report(_read_text(path), res_data)
+        strict = status == "success" and len(report_files) == 1
+        (errors if strict else warnings).extend(f"[Check 10] {path.name}: {x}" for x in issues[:5])
+        warnings.extend(f"[Check 10] {path.name}: {x}" for x in notes[:3])
     code = 1 if errors else 0
     _write_json_out({"ok": code == 0, "exit_code": code, "errors": errors, "warnings": warnings, "passes": passes, "media_checks": media_results}, args.report)
     return code

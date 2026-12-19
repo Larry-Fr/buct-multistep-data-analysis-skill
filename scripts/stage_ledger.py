@@ -15,6 +15,8 @@ def replay(records):
         if not isinstance(row, dict) or type(row.get("stage")) is not int or row["stage"] not in range(1, 6):
             raise ValueError("invalid stage record")
         stage = row["stage"]
+        if row.get("status") not in ("completed", "degraded", "rolled_back"):
+            raise ValueError(f"stage {stage}: unknown or unfinished status, verify before reuse")
         rollback = row.get("status") == "rolled_back"
         target = row.get("rollback_to") if rollback else stage
         if type(target) is not int or not 1 <= target <= stage:
@@ -37,11 +39,17 @@ def problems(live, work):
     for stage, row in live.items():
         if row.get("missing_artifacts"):
             yield f"stage {stage}: missing {row['missing_artifacts']}"
-        for a in row.get("artifacts") or []:
+        artifacts = row.get("artifacts") or []
+        if not isinstance(artifacts, list):
+            raise ValueError(f"stage {stage}: artifacts must be a list")
+        for a in artifacts:
             if isinstance(a, dict) and a.get("exists") is False:
                 yield f"stage {stage}: missing {a.get('path', 'file')}"
             elif isinstance(a, dict) and a.get("sha256"):
-                p = Path(a.get("resolved_path") or a.get("path") or "")
+                raw = a.get("resolved_path") or a.get("path")
+                if not isinstance(raw, str) or not raw:
+                    raise ValueError(f"stage {stage}: invalid artifact path")
+                p = Path(raw)
                 if not p.is_absolute():
                     p = Path(work) / p
                 if not p.is_file() or sha256_file(p) != a["sha256"]:
